@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar, overload
@@ -9,7 +10,7 @@ from openai.types.chat.chat_completion import ChatCompletion
 from openai.types.shared.chat_model import ChatModel
 from openai.types.shared_params.reasoning_effort import ReasoningEffort
 from openai.types.shared_params.response_format_json_schema import JSONSchema, ResponseFormatJSONSchema
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from browser_use.llm.base import BaseChatModel
 from browser_use.llm.exceptions import ModelProviderError, ModelRateLimitError
@@ -19,6 +20,38 @@ from browser_use.llm.schema import SchemaOptimizer
 from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
 
 T = TypeVar('T', bound=BaseModel)
+
+
+def _parse_output_format_from_model_content(content: str, output_format: type[T], model: str) -> T:
+	"""Parse structured agent output; tolerate trailing text some models append after valid JSON."""
+	text = (content or '').strip()
+	if not text:
+		raise ModelProviderError(
+			message='Failed to parse structured output from model response - empty content',
+			status_code=500,
+			model=model,
+		)
+	if text.startswith('```'):
+		lines = text.split('\n', 1)
+		text = lines[1] if len(lines) > 1 else text
+		if text.endswith('```'):
+			text = text[: text.rfind('```')].strip()
+
+	try:
+		return output_format.model_validate_json(text)
+	except ValidationError as e:
+		err_msg = str(e).lower()
+		if 'trailing' not in err_msg and 'json_invalid' not in err_msg and 'extra data' not in err_msg:
+			raise
+		# First complete JSON object only (e.g. reasoning models emitting prose after the closing brace)
+		start = text.find('{')
+		if start == -1:
+			raise e
+		try:
+			obj, _end = json.JSONDecoder().raw_decode(text[start:])
+		except json.JSONDecodeError:
+			raise e
+		return output_format.model_validate(obj)
 
 
 @dataclass
@@ -281,7 +314,7 @@ class ChatOpenAI(BaseChatModel):
 
 				usage = self._get_usage(response)
 
-				parsed = output_format.model_validate_json(choice.message.content)
+				parsed = _parse_output_format_from_model_content(choice.message.content, output_format, self.name)
 
 				return ChatInvokeCompletion(
 					completion=parsed,

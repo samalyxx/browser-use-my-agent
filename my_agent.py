@@ -1,6 +1,8 @@
 from browser_use import Agent, Browser, ChatOpenAI
 import asyncio
 import os
+from pathlib import Path
+
 from dotenv import load_dotenv
 
 
@@ -32,7 +34,20 @@ async def main():
         )
 
     profile_directory = select_chrome_profile()
-    browser = Browser.from_system_chrome(profile_directory=profile_directory)
+    # keep_alive: after agent.run() returns, do not kill Chrome (OTP entry + inspecting the window is easier).
+    browser = Browser.from_system_chrome(profile_directory=profile_directory, keep_alive=True)
+
+    llm_primary = ChatOpenAI(
+        model='gpt-5.4',
+        max_completion_tokens=16384,
+        timeout=180.0,
+    )
+    llm_fallback = ChatOpenAI(
+        model='gpt-4.1',
+        max_completion_tokens=16384,
+        temperature=0.1,
+        timeout=180.0,
+    )
 
     agent = Agent(
         task='''
@@ -59,9 +74,11 @@ https://searchfit.ai/
 * DO NOT use Google or social login
 * Email: <secret>searchfit_email</secret>
 * Password: <secret>searchfit_password</secret>
-* If OTP or verification is required:
-  -> STOP immediately
-  -> Output: "OTP REQUIRED - MANUAL VERIFICATION NEEDED"
+* If OTP, email code, or “new device” verification appears:
+  -> Do **not** call `done` yet — the product exploration is not finished.
+  -> Use the **wait** action for **180 seconds** so the operator can enter the code in this same Chrome window.
+  -> After the wait, continue from the live page: if you see the signed-in app (dashboard, sidebar, etc.), start the exploration checklist below immediately.
+  -> If the verification screen is still shown, use **wait** once more (180s). Only if still blocked after that, call `done` with a short explanation (no full documentation required in that case).
 
 ---
 
@@ -188,14 +205,23 @@ Your mindset:
 You are reverse-engineering a SaaS product for cloning.
 Think like a product manager + senior engineer.
 ''',
-        llm=ChatOpenAI(model='gpt-4o-mini'),
+        llm=llm_primary,
+        fallback_llm=llm_fallback,
         browser=browser,
+        # OTP hand-off uses wait(180s); allow the whole step to finish without timing out.
+        step_timeout=300,
+        llm_timeout=240,
         sensitive_data={
             'searchfit_email': login_email,
             'searchfit_password': login_password,
         },
     )
-    await agent.run()
+    history = await agent.run()
+    result = history.final_result()
+    if result:
+        out_path = Path(__file__).resolve().parent / 'searchfit_product_documentation.md'
+        out_path.write_text(result, encoding='utf-8')
+        print(f'\nDocumentation saved to: {out_path}')
 
 
 if __name__ == '__main__':

@@ -1,3 +1,4 @@
+import errno
 import os
 import sys
 import tempfile
@@ -535,6 +536,36 @@ class ProxySettings(BaseModel):
 		return getattr(self, key)
 
 
+def _copytree_skip_locked_chrome_profile(src: Path, dst: Path) -> None:
+	"""Copy a Chrome profile directory; skip files locked while Chrome is running (Windows WinError 32)."""
+	import shutil
+
+	if not src.is_dir():
+		return
+
+	for src_root, _dirnames, filenames in os.walk(src, topdown=True, followlinks=False):
+		src_root_path = Path(src_root)
+		rel = src_root_path.relative_to(src)
+		dst_dir = dst / rel
+		dst_dir.mkdir(parents=True, exist_ok=True)
+		for name in filenames:
+			src_file = src_root_path / name
+			dst_file = dst_dir / name
+			try:
+				shutil.copy2(src_file, dst_file)
+			except OSError as e:
+				winerr = getattr(e, 'winerror', None)
+				if sys.platform == 'win32' and winerr in (32, 33):
+					logger.warning(
+						f'Skipped locked Chrome profile file (quit Chrome for a full copy): {_log_pretty_path(src_file)}'
+					)
+					continue
+				if e.errno in (errno.EBUSY, errno.EACCES):
+					logger.warning(f'Skipped locked profile file: {_log_pretty_path(src_file)}')
+					continue
+				raise
+
+
 class BrowserProfile(BrowserConnectArgs, BrowserLaunchPersistentContextArgs, BrowserLaunchArgs, BrowserNewContextArgs):
 	"""
 	A BrowserProfile is a static template collection of kwargs that can be passed to:
@@ -827,7 +858,7 @@ class BrowserProfile(BrowserConnectArgs, BrowserLaunchPersistentContextArgs, Bro
 		if path_original_profile.exists():
 			import shutil
 
-			shutil.copytree(path_original_profile, path_temp_profile)
+			_copytree_skip_locked_chrome_profile(path_original_profile, path_temp_profile)
 			local_state_src = path_original_user_data / 'Local State'
 			local_state_dst = Path(temp_dir) / 'Local State'
 			if local_state_src.exists():
